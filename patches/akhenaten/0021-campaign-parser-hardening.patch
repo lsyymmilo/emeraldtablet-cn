@@ -1,0 +1,163 @@
+--- a/src/game/mission.cpp
++++ b/src/game/mission.cpp
+@@ -10,12 +10,16 @@
+ 
+ const e_campaign_tokens_t ANK_CONFIG_ENUM(e_campaign_tokens);
+ 
++constexpr int MAX_MISSION_NAMES = 300;
++constexpr int MISSION_NAME_SIZE = 300;
++constexpr int MAX_MISSION_STEPS = 50;
++
+ struct mission_data_t {
+-    uint8_t map_names[300][300];
++    uint8_t map_names[MAX_MISSION_NAMES][MISSION_NAME_SIZE];
+     int map_name_nums = 0;
+ 
+     struct {
+-        mission_step_t steps[50];
++        mission_step_t steps[MAX_MISSION_STEPS];
+         int num_steps = 0;
+     } campaigns[MAX_MISSION_CAMPAIGNS];
+     int num_campaigns = 0;
+@@ -119,6 +123,11 @@
+     int skip = index_of(ptr, ',', (int)(end_ptr - ptr));
+     if (skip == 0)
+         skip = index_of(ptr, '\n', (int)(end_ptr - ptr) + 2) - 1;
++    // Neither separator in reach: index_of answers 0, so skip is -1 and the
++    // pointer would walk backwards into text that was already parsed. There is
++    // nothing left on this line.
++    if (skip < 0)
++        return end_ptr;
+     ptr += skip;
+     return ptr;
+ }
+@@ -152,33 +161,72 @@
+     int action = -2;
+     int data_line_idx = 0;
+     do {
+-        line_end = index_of(ptr, '\n', filesize);
+-        int line_size = line_end;
+-        if (line_end == 0)
+-            line_size = filesize - (ptr - haystack);
+-        else
+-            line_size -= 2;
++        // Search only what is left of the file. The old bound let index_of read
++        // past the end of the buffer once ptr had moved into it.
++        const int remaining = filesize - (int)(ptr - haystack);
++        line_end = index_of(ptr, '\n', remaining);
++        int line_size = 0;
++        int eol_size = 0;
++        if (line_end == 0) {
++            line_size = remaining; // last line, nothing after it
++        } else {
++            // campaign.txt ships CRLF, but drop the '\r' only when it is really
++            // there: subtracting two from an LF-only copy ate the last character
++            // of every line.
++            line_size = line_end - 1;
++            eol_size = 1;
++            if (line_size > 0 && ptr[line_size - 1] == '\r') {
++                line_size--;
++                eol_size = 2;
++            }
++        }
+         const uint8_t* endl = ptr + line_size;
+         int comment = index_of(ptr, ';', line_size);
+         if (comment != 1 && line_size > 0) {
+-            if (index_of(ptr, '[', line_size)) {
++            // Section detection must anchor to the line PREFIX. Testing "line
++            // contains '['" breaks on multi-byte (Big5/GBK) campaign names: those
++            // encodings can hide 0x5B ('[') inside a character's second byte
++            // (Big5 0xA5 0x5B is '加'), which spawned phantom campaigns. An empty
++            // phantom campaign then made the previous-campaign link index
++            // steps[-1] and wrote a pointer over the next campaign's num_steps,
++            // which crashed the is_campaign_end pass. Lead bytes are >= 0x80, so
++            // a leading ASCII byte can never belong to a multi-byte character.
++            if (ptr[0] == '[') {
+                 data_line_idx = 0;
+                 if (index_of_string((pcstr)ptr, string_from_ascii("MISSION_NAMES"), line_size)) {
+                     action = -1;
+-                } else {
++                } else if (g_mission_data.num_campaigns < MAX_MISSION_CAMPAIGNS) {
+                     g_mission_data.num_campaigns++;
+                     action++;
++                } else {
++                    logs::error("campaign.txt: more than %d campaigns, section ignored",
++                      MAX_MISSION_CAMPAIGNS);
+                 }
+             } else {
+                 if (action == -1) {
+-                    buf2.clear();
+-                    buf2.write_raw(ptr, line_size);
+-                    buf2.reset_offset();
+-                    buf2.read_raw(g_mission_data.map_names[data_line_idx], line_size);
+-                    g_mission_data.map_name_nums++;
++                    // Both the row index and the row width come from the file.
++                    if (data_line_idx < MAX_MISSION_NAMES) {
++                        int name_size = line_size;
++                        if (name_size > MISSION_NAME_SIZE - 1) {
++                            name_size = MISSION_NAME_SIZE - 1;
++                        }
++                        buf2.clear();
++                        buf2.write_raw(ptr, name_size);
++                        buf2.reset_offset();
++                        buf2.read_raw(g_mission_data.map_names[data_line_idx], name_size);
++                        g_mission_data.map_name_nums++;
++                    }
++                } else if (g_mission_data.num_campaigns <= 0) {
++                    // A data row before the first [section] would index campaigns[-1].
++                    logs::error("campaign.txt: data line outside any campaign section");
+                 } else {
+                     auto campaign = &g_mission_data.campaigns[g_mission_data.num_campaigns - 1];
+-                    if (index_of_string((pcstr)ptr, string_from_ascii("mission"), line_size)) {
++                    const bool mission_row
++                      = line_size >= 7 && memcmp(ptr, "mission", 7) == 0;
++                    if (mission_row && campaign->num_steps >= MAX_MISSION_STEPS) {
++                        logs::error("campaign.txt: more than %d missions in one campaign,"
++                          " row ignored", MAX_MISSION_STEPS);
++                    } else if (mission_row) {
+                         campaign->num_steps++;
+                         auto step = &campaign->steps[campaign->num_steps - 1];
+                         ptr = skip_non_digits(ptr);
+@@ -193,7 +241,10 @@
+                             else
+                                 step->path_ids[i] = -1;
+                         }
+-                        step->map_name = (const uint8_t*)g_mission_data.map_names[step->scenario_id];
++                        step->map_name = (step->scenario_id >= 0
++                            && step->scenario_id < MAX_MISSION_NAMES)
++                          ? (const uint8_t*)g_mission_data.map_names[step->scenario_id]
++                          : nullptr;
+                         step->campaign_id = g_mission_data.num_campaigns - 1;
+                         if (step->campaign_id == 0 && campaign->num_steps == 1)
+                             step->mission_rank = 0;
+@@ -205,9 +256,10 @@
+                             step->previous_in_list = &prev_campaign->steps[prev_campaign->num_steps - 1];
+                             step->previous_in_list->next_in_list = step;
+                         }
+-                    } else if (index_of_string((pcstr)ptr, string_from_ascii("choicescreen"), line_size)) {
++                    } else if (line_size >= 12 && memcmp(ptr, "choicescreen", 12) == 0) {
+                         // Legacy choice-screen row: keep parser in sync, no runtime effect.
+-                        if (campaign->num_steps == 0)
++                        if (campaign->num_steps == 0
++                          && campaign->num_steps < MAX_MISSION_STEPS)
+                             campaign->num_steps++;
+                         auto step = &campaign->steps[campaign->num_steps - 1];
+                         int tmp_graphics = 0;
+@@ -222,7 +274,7 @@
+                             step->previous_in_list = &prev_campaign->steps[prev_campaign->num_steps - 1];
+                             step->previous_in_list->next_in_list = step;
+                         }
+-                    } else if (index_of_string((pcstr)ptr, string_from_ascii("choice"), line_size)) {
++                    } else if (line_size >= 6 && memcmp(ptr, "choice", 6) == 0) {
+                         skip_choice_branch_fields(ptr, endl);
+                     }
+                 }
+@@ -232,7 +284,7 @@
+         }
+         num_lines++;
+         if (line_end)
+-            ptr = endl + 2;
++            ptr = endl + eol_size;
+     } while (line_end);
+ 
+     for (int c = 0; c < g_mission_data.num_campaigns; ++c) {

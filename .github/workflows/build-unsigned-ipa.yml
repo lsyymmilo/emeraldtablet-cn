@@ -1,0 +1,65 @@
+name: Build unsigned iOS IPA
+
+# Manual trigger from the Actions tab, or push a tag like v0.1.1-cn.
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*-cn"
+
+jobs:
+  build-ipa:
+    runs-on: macos-14
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Ensure pinned Akhenaten engine
+        run: |
+          set -euo pipefail
+          ENGINE_COMMIT="38cb947ead3895408ea32f74fda6e37921a42bd3"
+          if [ -e engines/akhenaten/.git ]; then
+            git submodule update --init --recursive
+          fi
+          if [ ! -f engines/akhenaten/CMakeLists.txt ]; then
+            rm -rf engines/akhenaten
+            git clone https://github.com/dalerank/Akhenaten.git engines/akhenaten
+          fi
+          if [ -d engines/akhenaten/.git ]; then
+            git -C engines/akhenaten fetch --depth 1 origin "$ENGINE_COMMIT" || true
+            git -C engines/akhenaten checkout "$ENGINE_COMMIT"
+            echo "engine HEAD: $(git -C engines/akhenaten rev-parse HEAD)"
+          fi
+
+      - name: Toolchain
+        run: |
+          set -euo pipefail
+          cmake --version || brew install cmake
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Build unsigned IPA
+        run: |
+          set -euo pipefail
+          chmod +x scripts/*.sh
+          bash scripts/build-ios-unsigned.sh
+
+      - name: Collect artifact
+        run: |
+          set -euo pipefail
+          ls -l build/release
+          mkdir -p out
+          cp build/release/*.ipa out/
+          shasum -a 256 out/*.ipa > out/SHA256.txt
+          cat out/SHA256.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EmeraldTablet-unsigned-ipa
+          path: out/*
+          if-no-files-found: error
+          retention-days: 30
