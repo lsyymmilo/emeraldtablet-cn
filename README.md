@@ -1,0 +1,3 @@
+# emeraldtablet-cn
+
+seed
